@@ -92,13 +92,18 @@
         <button id="voice-recording-start" class="secondary" type="button">开始录音</button>
         <button id="voice-recording-stop" class="secondary danger" type="button">停止录音</button>
       </div>
+      <div class="control-panel call-actions">
+        <button id="voice-runtime-install" class="secondary" type="button">安装 QDC507 音频组件</button>
+        <button id="voice-runtime-prepare" class="secondary" type="button">准备模块音频</button>
+        <button id="voice-runtime-restore" class="secondary danger" type="button">关闭 ADB 并恢复 USB</button>
+      </div>
       <p id="voice-status" class="inline-status">正在检查 VoLTE 与 USB Audio...</p>
       <div id="voice-audio-grid" class="diagnostic-grid"></div>
       <h2 class="subheading">当前通话</h2>
       <div id="voice-calls" class="list empty">当前没有语音通话</div>
       <h2 class="subheading">最近通话</h2>
       <div id="voice-history" class="list empty">暂无通话记录</div>
-      <p class="inline-status">实验功能：录音必须手动开始，左声道为对方、右声道为本机麦克风，文件仅保存在本机 DJOneHub 数据目录。录音前请告知通话对方并遵守当地法律。建议使用耳机避免回声；紧急呼叫不在本功能测试范围内。</p>
+      <p class="inline-status">实验功能：QDC507 组件只在确认后从固定上游提交下载并校验，驱动仅临时加载到模块，模块重启即清除；准备过程会临时启用 ADB 并重启模块。录音必须手动开始，左声道为对方、右声道为本机麦克风，文件仅保存在本机。建议使用耳机避免回声；紧急呼叫不在本功能测试范围内。</p>
     </section>
 
     <section id="network" class="view">

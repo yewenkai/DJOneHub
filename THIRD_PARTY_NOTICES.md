@@ -24,6 +24,26 @@ Go bindings for the cross-platform miniaudio library.
 - miniaudio source: <https://github.com/mackron/miniaudio>
 - miniaudio license: public domain or MIT-0, at the recipient's option
 
+## Optional MaVo QDC507 voice runtime
+
+DJOneHub can, only after explicit confirmation in the local UI, download three
+optional QDC507 runtime files directly from the immutable MaVo commit below.
+They are not copied into this repository and are not bundled in DJOneHub
+release archives.
+
+- Project: <https://github.com/moluncn/mavo>
+- Pinned commit: `0443dfdaf8aec086fd76ba2ee9152fd908114524`
+- Pinned directory: `Resources/ModuleVoice`
+- User-space helper: MIT
+- `qdc507_aprv3.ko` and `qdc507_voice.ko`: identified upstream as GPL-2.0 kernel modules
+
+DJOneHub downloads the upstream `manifest.json`, `COPYING-GPL-2.0`, and
+`MODULE-REPORT.md` together with the runtime payload and verifies every file by
+its pinned size and SHA-256. Files are cached under the current user's
+DJOneHub data directory and copied only to the module's temporary filesystem.
+This integrity check does not prove source correspondence or compatibility
+with firmware other than the explicitly checked QDC507 Linux 3.18.44 target.
+
 ## Vendored Source Dependencies
 
 The source repository includes vendored dependencies under `third_party/` so the versions used by DJOneHub remain reproducible. Their original copyright notices and license texts are retained in the corresponding directories.

@@ -13,7 +13,7 @@ EG25-G. It does not require UTM for AT-mode management.
   live traffic, route status, recent SMS and call/SMS notifications
 - Execute explicit AT commands
 - USB network diagnostics, asynchronous DHCP repair, traffic counters and cellular history charts
-- Experimental VoLTE call control and macOS audio bridge diagnostics
+- Experimental VoLTE call control, buffered macOS audio bridge, and an opt-in QDC507 temporary PCM runtime
 - Local management page at `http://127.0.0.1:7575`
 - Packaged Apple Silicon release (Intel packaging is planned separately)
 
@@ -103,7 +103,9 @@ Logs are written to `~/Library/Logs/DJOneHub`.
 
 - Native QMI/MBIM control, Linux udev and network-namespace orchestration are
   excluded from this macOS entry point.
-- VoLTE call audio depends on the modem firmware accepting the PCM interface
-  used by the experimental macOS audio bridge.
+- Standard VoLTE call audio uses QPCMV when the modem accepts it. The tested
+  QDC507/3.18.44 firmware can instead use an explicitly installed temporary
+  runtime downloaded from a pinned MaVo commit. This optional path requires
+  Android platform-tools `adb`; it does not require Docker or flash firmware.
 - The release uses an ad-hoc signature rather than an Apple Developer ID. On
   first run, macOS may require approval in Privacy & Security.

@@ -432,6 +432,19 @@ const voiceCallStateNames = {
   unknown: "未知状态",
 };
 
+const voiceRuntimePhaseNames = {
+  unavailable: "未安装",
+  downloading: "正在下载",
+  ready: "已安装",
+  preparing: "正在准备",
+  prepared: "已准备",
+  routing: "正在接通",
+  active: "路由运行中",
+  stopping: "正在停止",
+  failed: "需要处理",
+  demo: "演示模式",
+};
+
 function renderVoiceCalls(calls, audio, recording) {
   const list = $("#voice-calls");
   const rows = Array.isArray(calls) ? calls : [];
@@ -503,16 +516,31 @@ function renderVoiceOverview(overview) {
   const inventory = overview.inventory || {};
   const audio = overview.audio || {};
   const recording = overview.recording || {};
+  const runtime = overview.runtime || {};
+  const calls = Array.isArray(overview.calls) ? overview.calls : [];
+  const runtimeBusy = ["downloading", "preparing", "routing", "stopping"].includes(runtime.phase);
+  const runtimeDisabled = runtime.phase === "demo";
+  $("#voice-runtime-install").disabled = runtimeDisabled || runtimeBusy || Boolean(runtime.installed) || Boolean(runtime.active) || calls.length > 0;
+  $("#voice-runtime-prepare").disabled = runtimeDisabled || runtimeBusy || !runtime.installed || Boolean(runtime.active) || calls.length > 0;
+  $("#voice-runtime-restore").disabled = runtimeDisabled || runtimeBusy || !runtime.adb_enabled || calls.length > 0;
+  const runtimeProgress = runtime.current_artifact
+    ? `${runtime.current_artifact} · ${formatTrafficBytes(runtime.completed_bytes || 0)} / ${formatTrafficBytes(runtime.total_bytes || 0)}`
+    : (runtime.last_error || `版本 ${runtime.runtime_version || "--"}`);
+  const routeMode = overview.route_mode === "qdc507" ? "QDC507 PCM" : (overview.route_mode === "qpcmv" ? "QPCMV" : "等待通话");
+  const bufferEvents = Number(audio.dropped_frames || 0) + Number(audio.starved_frames || 0);
   $("#voice-audio-grid").replaceChildren(
     diagnosticCard("USB Audio", overview.uac_enabled ? "已识别" : "未识别", inventory.error || "AC / AS Interface"),
     diagnosticCard("模块下行", inventory.module_capture || audio.module_capture || "--", "模块通话音频 → Mac"),
     diagnosticCard("模块上行", inventory.module_playback || audio.module_playback || "--", "Mac 麦克风 → 模块"),
     diagnosticCard("Mac 麦克风", inventory.mac_capture || audio.mac_capture || "--"),
     diagnosticCard("Mac 播放", inventory.mac_playback || audio.mac_playback || "--"),
-    diagnosticCard("模块音频路由", overview.audio_route ? "已接通" : "未接通", overview.audio_route ? "QPCMV 已在通话中启用" : "接通电话后自动启用"),
+    diagnosticCard("QDC507 组件", voiceRuntimePhaseNames[runtime.phase] || runtime.phase || "未知", runtimeProgress),
+    diagnosticCard("ADB 工具 / 接口", runtime.adb_available ? (runtime.adb_enabled ? "已连接" : "工具可用") : "未安装 adb", runtime.adb_enabled ? "模块调试接口已临时启用" : "不依赖 Docker"),
+    diagnosticCard("模块音频路由", overview.audio_route ? "已接通" : "未接通", `${routeMode} · 接通电话后自动启用`),
     diagnosticCard("模块下行电平", `${audio.module_level || 0}%`, "对方声音进入模块 USB Audio"),
     diagnosticCard("Mac 麦克风电平", `${audio.mac_level || 0}%`, "本机声音送往模块 USB Audio"),
     diagnosticCard("音频桥", audio.running ? "运行中" : (audio.stopping ? "正在停止" : "已停止"), audio.running ? `${audio.sample_rate || 8000} Hz · 单声道` : (audio.last_error || "需要时手动或随拨号启动")),
+    diagnosticCard("缓冲健康", bufferEvents ? `${bufferEvents} 帧事件` : "正常", `丢帧 ${audio.dropped_frames || 0} · 欠载静音 ${audio.starved_frames || 0}`),
     diagnosticCard(
       "通话录音",
       recording.running ? "录音中" : (recording.file_name ? "已保存" : "未开始"),
@@ -525,6 +553,7 @@ function renderVoiceOverview(overview) {
     overview.ims ? `IMS ${overview.ims}` : "",
     overview.warning || "",
     overview.last_error ? `最近提示：${overview.last_error}` : "",
+    runtime.last_error ? `组件提示：${runtime.last_error}` : "",
   ].filter(Boolean);
   $("#voice-status").textContent = messages.join(" · ") || "通话控制已就绪";
   renderVoiceCalls(overview.calls, audio, recording);
@@ -553,6 +582,8 @@ async function loadVoiceCalls() {
       voiceOverview.calls = status.calls;
       voiceOverview.audio = status.audio;
       voiceOverview.audio_route = status.audio_route;
+      voiceOverview.route_mode = status.route_mode;
+      voiceOverview.runtime = status.runtime;
       voiceOverview.recording = status.recording;
       renderVoiceOverview(voiceOverview);
     }
@@ -1591,6 +1622,40 @@ $("#voice-audio-start").addEventListener("click", () => runVoiceAction(
 $("#voice-audio-stop").addEventListener("click", () => runVoiceAction(
   $("#voice-audio-stop"), "/api/voice/audio/stop", {}, "Mac 双向音频桥已停止",
 ));
+$("#voice-runtime-install").addEventListener("click", async () => {
+  const confirmed = await showModal({
+    title: "安装 QDC507 音频组件",
+    message: "将从 MaVo 的固定提交下载约 1 MB 运行组件并校验 SHA-256。内核模块不会打进 DJOneHub 安装包，也不会刷写模块固件。",
+    confirmLabel: "下载并校验",
+  });
+  if (!confirmed) return;
+  await runVoiceAction(
+    $("#voice-runtime-install"), "/api/voice/runtime/install", {}, "QDC507 音频组件已安装",
+  );
+});
+$("#voice-runtime-prepare").addEventListener("click", async () => {
+  const confirmed = await showModal({
+    title: "准备模块通话音频",
+    message: "将授权并临时启用模块 ADB、保存当前 USB 配置、重启模块一次，再把已校验组件加载到临时文件系统。准备期间网络和短信会短暂断开。",
+    confirmLabel: "准备并重启",
+  });
+  if (!confirmed) return;
+  await runVoiceAction(
+    $("#voice-runtime-prepare"), "/api/voice/runtime/prepare", {}, "QDC507 通话音频已准备",
+  );
+});
+$("#voice-runtime-restore").addEventListener("click", async () => {
+  const confirmed = await showModal({
+    title: "关闭 ADB 并恢复 USB",
+    message: "将停止模块音频路由、恢复准备前保存的 USB 配置并重启模块。之后如需有声通话，需要再次准备。",
+    confirmLabel: "恢复并重启",
+    danger: true,
+  });
+  if (!confirmed) return;
+  await runVoiceAction(
+    $("#voice-runtime-restore"), "/api/voice/runtime/restore", {}, "模块 USB 配置已恢复",
+  );
+});
 $("#voice-recording-start").addEventListener("click", async () => {
   const confirmed = await showModal({
     title: "开始通话录音",

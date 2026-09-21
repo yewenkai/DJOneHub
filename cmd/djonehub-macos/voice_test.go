@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"sync"
 	"testing"
 	"time"
 )
@@ -8,6 +10,38 @@ import (
 type fakeVoiceAudioBridge struct {
 	started bool
 }
+
+type fakeModuleVoiceRuntime struct {
+	mu         sync.Mutex
+	status     qdcVoiceRuntimeStatus
+	startCount int
+	stopCount  int
+}
+
+func (r *fakeModuleVoiceRuntime) Status() qdcVoiceRuntimeStatus {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.status
+}
+func (r *fakeModuleVoiceRuntime) ObserveUSBCfg(string)          {}
+func (r *fakeModuleVoiceRuntime) Install(context.Context) error { return nil }
+func (r *fakeModuleVoiceRuntime) Prepare(context.Context) error { return nil }
+func (r *fakeModuleVoiceRuntime) StartRoute(context.Context) error {
+	r.mu.Lock()
+	r.startCount++
+	r.status.Active = true
+	r.mu.Unlock()
+	return nil
+}
+func (r *fakeModuleVoiceRuntime) StopRoute(context.Context) error {
+	r.mu.Lock()
+	r.stopCount++
+	r.status.Active = false
+	r.mu.Unlock()
+	return nil
+}
+func (r *fakeModuleVoiceRuntime) RestoreUSB(context.Context) error { return nil }
+func (r *fakeModuleVoiceRuntime) Shutdown()                        {}
 
 func (b *fakeVoiceAudioBridge) Inventory() voiceAudioInventory {
 	return voiceAudioInventory{Available: true}
@@ -92,6 +126,51 @@ func TestStartAudioEnablesRouteBeforeCoreAudio(t *testing.T) {
 	}
 	if !audio.started || !service.audioRoute {
 		t.Fatalf("started=%v audioRoute=%v", audio.started, service.audioRoute)
+	}
+}
+
+func TestPreparedQDC507RuntimeStartsOnlyAfterCallIsActive(t *testing.T) {
+	audio := &fakeVoiceAudioBridge{}
+	runtime := &fakeModuleVoiceRuntime{status: qdcVoiceRuntimeStatus{Prepared: true, Phase: "prepared"}}
+	service := &voiceService{
+		runAT: func(command string, _ time.Duration) (string, error) {
+			if command == "AT+QPCMV=1,2" {
+				t.Fatalf("prepared QDC507 runtime unexpectedly used QPCMV")
+			}
+			return "OK", nil
+		},
+		audio: audio, runtime: runtime,
+	}
+	if err := service.StartAudio(); err != nil {
+		t.Fatal(err)
+	}
+	if service.audioRoute || service.routeMode != "qdc507" {
+		t.Fatalf("route=%v mode=%q", service.audioRoute, service.routeMode)
+	}
+	service.ObserveCalls([]voiceCall{{ID: 1, State: "dialing"}})
+	if runtime.startCount != 0 {
+		t.Fatalf("route started while dialing: %d", runtime.startCount)
+	}
+	service.ObserveCalls([]voiceCall{{ID: 1, State: "active"}})
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		service.mu.Lock()
+		ready := service.audioRoute
+		service.mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	service.mu.Lock()
+	routeReady := service.audioRoute
+	service.mu.Unlock()
+	if !routeReady || runtime.startCount != 1 {
+		t.Fatalf("routeReady=%v startCount=%d", routeReady, runtime.startCount)
+	}
+	service.StopAudio()
+	if runtime.stopCount == 0 {
+		t.Fatal("QDC507 route was not stopped with the audio bridge")
 	}
 }
 

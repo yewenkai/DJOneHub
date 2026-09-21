@@ -35,6 +35,8 @@ type voiceAudioStatus struct {
 	SampleRate     uint32 `json:"sample_rate,omitempty"`
 	ModuleLevel    uint32 `json:"module_level,omitempty"`
 	MacLevel       uint32 `json:"mac_level,omitempty"`
+	DroppedFrames  uint64 `json:"dropped_frames,omitempty"`
+	StarvedFrames  uint64 `json:"starved_frames,omitempty"`
 	Warning        string `json:"warning,omitempty"`
 	LastError      string `json:"last_error,omitempty"`
 }

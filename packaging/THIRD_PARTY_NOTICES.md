@@ -12,6 +12,15 @@ The experimental macOS VoLTE audio bridge uses `github.com/gen2brain/malgo`
 - malgo source: <https://github.com/gen2brain/malgo>
 - miniaudio source: <https://github.com/mackron/miniaudio>
 
+DJOneHub can optionally download a QDC507 voice runtime directly from MaVo at
+pinned commit `0443dfdaf8aec086fd76ba2ee9152fd908114524`. These files are not
+bundled in this release. The user-space helper is MIT licensed; the two
+loadable kernel modules are identified upstream as GPL-2.0. DJOneHub downloads
+and verifies the accompanying license and manifest files together with the
+runtime payload.
+
+- MaVo source: <https://github.com/moluncn/mavo/tree/0443dfdaf8aec086fd76ba2ee9152fd908114524/Resources/ModuleVoice>
+
 DJOneHub is distributed under the terms in `LICENSE`, including its required upstream notice.
 
 The native macOS call and SMS notifier is adapted from the notifier in

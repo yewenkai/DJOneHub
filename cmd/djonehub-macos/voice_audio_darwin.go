@@ -18,8 +18,12 @@ type coreAudioBridge struct {
 	mu              sync.Mutex
 	inventoryMu     sync.Mutex
 	context         *malgo.AllocatedContext
-	downlink        *malgo.Device
-	uplink          *malgo.Device
+	moduleCapture   *malgo.Device
+	modulePlayback  *malgo.Device
+	macCapture      *malgo.Device
+	macPlayback     *malgo.Device
+	downlinkBuffer  *pcmJitterBuffer
+	uplinkBuffer    *pcmJitterBuffer
 	status          voiceAudioStatus
 	inventory       voiceAudioInventory
 	selected        selectedVoiceDevices
@@ -99,26 +103,30 @@ func (b *coreAudioBridge) Start() error {
 		b.mu.Unlock()
 		return fmt.Errorf("上一次音频桥仍在停止，请稍后重试")
 	}
-	selected := b.selected
-	selectedReady := b.inventoryLoaded && b.inventory.Available
 	b.mu.Unlock()
-
-	if !selectedReady {
-		inventory := b.Inventory()
-		if !inventory.Available {
-			return b.recordStartError(fmt.Errorf("USB 音频端点不可用: %s", inventory.Error))
-		}
-		b.mu.Lock()
-		selected = b.selected
-		b.mu.Unlock()
-	}
 
 	context, err := initCoreAudioContext()
 	if err != nil {
 		return b.recordStartError(fmt.Errorf("初始化 CoreAudio 失败: %w", err))
 	}
-	downlink, err := initDuplexVoiceDevice(
-		context, selected.moduleCapture, selected.macPlayback, &b.moduleLevel,
+	// USB audio object IDs change whenever the modem reboots or re-enumerates.
+	// Always select devices from the same fresh context used to open them.
+	selected, inventory, err := selectVoiceAudioDevices(context)
+	if err != nil {
+		_ = context.Uninit()
+		context.Free()
+		return b.recordStartError(fmt.Errorf("USB 音频端点不可用: %w", err))
+	}
+	inventory.Available = true
+	inventory.ModuleCapture = selected.moduleCapture.Name()
+	inventory.ModulePlayback = selected.modulePlayback.Name()
+	inventory.MacCapture = selected.macCapture.Name()
+	inventory.MacPlayback = selected.macPlayback.Name()
+	b.cacheInventory(selected, inventory, true)
+	downlinkBuffer := newVoiceJitterBuffer()
+	uplinkBuffer := newVoiceJitterBuffer()
+	moduleCapture, err := initVoiceCaptureDevice(
+		context, selected.moduleCapture, downlinkBuffer, &b.moduleLevel,
 		func(input []byte) {
 			if recorder := b.recorder.Load(); recorder != nil {
 				recorder.PushRemote(input)
@@ -130,8 +138,8 @@ func (b *coreAudioBridge) Start() error {
 		context.Free()
 		return b.recordStartError(fmt.Errorf("打开模块下行音频失败: %w", err))
 	}
-	uplink, err := initDuplexVoiceDevice(
-		context, selected.macCapture, selected.modulePlayback, &b.macLevel,
+	macCapture, err := initVoiceCaptureDevice(
+		context, selected.macCapture, uplinkBuffer, &b.macLevel,
 		func(input []byte) {
 			if recorder := b.recorder.Load(); recorder != nil {
 				recorder.PushLocal(input)
@@ -139,32 +147,64 @@ func (b *coreAudioBridge) Start() error {
 		},
 	)
 	if err != nil {
-		downlink.Uninit()
+		moduleCapture.Uninit()
 		_ = context.Uninit()
 		context.Free()
 		return b.recordStartError(fmt.Errorf("打开模块上行音频失败: %w", err))
 	}
 
-	if err := downlink.Start(); err != nil {
-		uplink.Uninit()
-		downlink.Uninit()
+	modulePlayback, err := initVoicePlaybackDevice(context, selected.modulePlayback, uplinkBuffer)
+	if err != nil {
+		macCapture.Uninit()
+		moduleCapture.Uninit()
 		_ = context.Uninit()
 		context.Free()
-		return b.recordStartError(fmt.Errorf("启动模块下行音频失败: %w", err))
+		return b.recordStartError(fmt.Errorf("打开模块上行音频失败: %w", err))
 	}
-	if err := uplink.Start(); err != nil {
-		_ = downlink.Stop()
-		uplink.Uninit()
-		downlink.Uninit()
+	macPlayback, err := initVoicePlaybackDevice(context, selected.macPlayback, downlinkBuffer)
+	if err != nil {
+		modulePlayback.Uninit()
+		macCapture.Uninit()
+		moduleCapture.Uninit()
 		_ = context.Uninit()
 		context.Free()
-		return b.recordStartError(fmt.Errorf("启动模块上行音频失败: %w", err))
+		return b.recordStartError(fmt.Errorf("打开 Mac 下行播放失败: %w", err))
+	}
+
+	devices := []struct {
+		device *malgo.Device
+		label  string
+	}{
+		{modulePlayback, "模块上行播放"},
+		{macPlayback, "Mac 下行播放"},
+		{moduleCapture, "模块下行采集"},
+		{macCapture, "Mac 麦克风采集"},
+	}
+	started := make([]*malgo.Device, 0, len(devices))
+	for _, item := range devices {
+		if err := item.device.Start(); err != nil {
+			for i := len(started) - 1; i >= 0; i-- {
+				_ = started[i].Stop()
+			}
+			macPlayback.Uninit()
+			modulePlayback.Uninit()
+			macCapture.Uninit()
+			moduleCapture.Uninit()
+			_ = context.Uninit()
+			context.Free()
+			return b.recordStartError(fmt.Errorf("启动%s失败: %w", item.label, err))
+		}
+		started = append(started, item.device)
 	}
 
 	b.mu.Lock()
 	b.context = context
-	b.downlink = downlink
-	b.uplink = uplink
+	b.moduleCapture = moduleCapture
+	b.modulePlayback = modulePlayback
+	b.macCapture = macCapture
+	b.macPlayback = macPlayback
+	b.downlinkBuffer = downlinkBuffer
+	b.uplinkBuffer = uplinkBuffer
 	b.status = voiceAudioStatus{
 		Running:        true,
 		ModuleCapture:  selected.moduleCapture.Name(),
@@ -194,8 +234,10 @@ func (b *coreAudioBridge) Stop() {
 		b.mu.Unlock()
 		return
 	}
-	uplink, downlink, context := b.uplink, b.downlink, b.context
-	b.uplink, b.downlink, b.context = nil, nil, nil
+	devices := []*malgo.Device{b.macCapture, b.moduleCapture, b.macPlayback, b.modulePlayback}
+	downlinkBuffer, uplinkBuffer, context := b.downlinkBuffer, b.uplinkBuffer, b.context
+	b.moduleCapture, b.modulePlayback, b.macCapture, b.macPlayback = nil, nil, nil, nil
+	b.downlinkBuffer, b.uplinkBuffer, b.context = nil, nil, nil
 	b.status.Running = false
 	b.status.Stopping = true
 	b.moduleLevel.Store(0)
@@ -203,13 +245,17 @@ func (b *coreAudioBridge) Stop() {
 	b.mu.Unlock()
 
 	go func() {
-		if uplink != nil {
-			_ = uplink.Stop()
-			uplink.Uninit()
+		for _, device := range devices {
+			if device != nil {
+				_ = device.Stop()
+				device.Uninit()
+			}
 		}
-		if downlink != nil {
-			_ = downlink.Stop()
-			downlink.Uninit()
+		if downlinkBuffer != nil {
+			downlinkBuffer.Reset()
+		}
+		if uplinkBuffer != nil {
+			uplinkBuffer.Reset()
 		}
 		if context != nil {
 			_ = context.Uninit()
@@ -281,36 +327,65 @@ func (b *coreAudioBridge) RecordingStatus() voiceRecordingStatus {
 func (b *coreAudioBridge) Status() voiceAudioStatus {
 	b.mu.Lock()
 	status := b.status
+	downlinkBuffer, uplinkBuffer := b.downlinkBuffer, b.uplinkBuffer
 	b.mu.Unlock()
 	status.ModuleLevel = b.moduleLevel.Load()
 	status.MacLevel = b.macLevel.Load()
+	if downlinkBuffer != nil {
+		status.DroppedFrames += downlinkBuffer.DroppedFrames()
+		status.StarvedFrames += downlinkBuffer.StarvedFrames()
+	}
+	if uplinkBuffer != nil {
+		status.DroppedFrames += uplinkBuffer.DroppedFrames()
+		status.StarvedFrames += uplinkBuffer.StarvedFrames()
+	}
 	return status
 }
 
-func initDuplexVoiceDevice(
+func newVoiceJitterBuffer() *pcmJitterBuffer {
+	bytesPerSecond := int(voiceSampleRate) * 2
+	return newPCMJitterBuffer(bytesPerSecond*2, bytesPerSecond*60/1000)
+}
+
+func initVoiceCaptureDevice(
 	context *malgo.AllocatedContext,
-	capture, playback malgo.DeviceInfo,
+	capture malgo.DeviceInfo,
+	buffer *pcmJitterBuffer,
 	level *atomic.Uint32,
 	onPCM func([]byte),
 ) (*malgo.Device, error) {
-	config := malgo.DefaultDeviceConfig(malgo.Duplex)
+	config := malgo.DefaultDeviceConfig(malgo.Capture)
 	config.Capture.DeviceID = capture.ID.Pointer()
 	config.Capture.Format = malgo.FormatS16
 	config.Capture.Channels = 1
+	config.SampleRate = voiceSampleRate
+	config.PeriodSizeInMilliseconds = 20
+	config.PerformanceProfile = malgo.LowLatency
+
+	callbacks := malgo.DeviceCallbacks{Data: func(_ []byte, input []byte, _ uint32) {
+		buffer.Write(input)
+		level.Store(pcmPeakPercent(input))
+		if onPCM != nil {
+			onPCM(input)
+		}
+	}}
+	return malgo.InitDevice(context.Context, config, callbacks)
+}
+
+func initVoicePlaybackDevice(
+	context *malgo.AllocatedContext,
+	playback malgo.DeviceInfo,
+	buffer *pcmJitterBuffer,
+) (*malgo.Device, error) {
+	config := malgo.DefaultDeviceConfig(malgo.Playback)
 	config.Playback.DeviceID = playback.ID.Pointer()
 	config.Playback.Format = malgo.FormatS16
 	config.Playback.Channels = 1
 	config.SampleRate = voiceSampleRate
 	config.PeriodSizeInMilliseconds = 20
 	config.PerformanceProfile = malgo.LowLatency
-
-	callbacks := malgo.DeviceCallbacks{Data: func(output, input []byte, _ uint32) {
-		clear(output)
-		copy(output, input)
-		level.Store(pcmPeakPercent(input))
-		if onPCM != nil {
-			onPCM(input)
-		}
+	callbacks := malgo.DeviceCallbacks{Data: func(output, _ []byte, _ uint32) {
+		buffer.Read(output)
 	}}
 	return malgo.InitDevice(context.Context, config, callbacks)
 }

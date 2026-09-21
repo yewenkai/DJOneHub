@@ -811,6 +811,9 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("POST /api/voice/hangup", a.voiceHangup)
 	mux.HandleFunc("POST /api/voice/audio/start", a.voiceAudioStart)
 	mux.HandleFunc("POST /api/voice/audio/stop", a.voiceAudioStop)
+	mux.HandleFunc("POST /api/voice/runtime/install", a.voiceRuntimeInstall)
+	mux.HandleFunc("POST /api/voice/runtime/prepare", a.voiceRuntimePrepare)
+	mux.HandleFunc("POST /api/voice/runtime/restore", a.voiceRuntimeRestore)
 	mux.HandleFunc("POST /api/voice/recording/start", a.voiceRecordingStart)
 	mux.HandleFunc("POST /api/voice/recording/stop", a.voiceRecordingStop)
 	content, _ := fs.Sub(webAssets, "web")
@@ -1278,6 +1281,13 @@ func (a *app) runATCommand(command string, timeout time.Duration) (string, error
 		return response, err
 	}
 	return a.modem.ExecuteAT(command, timeout)
+}
+
+func (a *app) runSensitiveATCommand(command string, timeout time.Duration) (string, error) {
+	if a.demo || a.modem == nil {
+		return a.runATCommand(command, timeout)
+	}
+	return a.modem.ExecuteATSilent(command, timeout)
 }
 
 func (a *app) sendSMS(w http.ResponseWriter, r *http.Request) {

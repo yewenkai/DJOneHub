@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -23,38 +24,53 @@ type voiceCall struct {
 }
 
 type voiceOverview struct {
-	Available  bool                 `json:"available"`
-	Calls      []voiceCall          `json:"calls"`
-	Audio      voiceAudioStatus     `json:"audio"`
-	Recording  voiceRecordingStatus `json:"recording"`
-	Inventory  voiceAudioInventory  `json:"inventory"`
-	UACEnabled bool                 `json:"uac_enabled"`
-	AudioRoute bool                 `json:"audio_route"`
-	USBCfg     string               `json:"usbcfg,omitempty"`
-	IMS        string               `json:"ims,omitempty"`
-	Warning    string               `json:"warning,omitempty"`
-	LastError  string               `json:"last_error,omitempty"`
+	Available  bool                  `json:"available"`
+	Calls      []voiceCall           `json:"calls"`
+	Audio      voiceAudioStatus      `json:"audio"`
+	Recording  voiceRecordingStatus  `json:"recording"`
+	Inventory  voiceAudioInventory   `json:"inventory"`
+	UACEnabled bool                  `json:"uac_enabled"`
+	AudioRoute bool                  `json:"audio_route"`
+	RouteMode  string                `json:"route_mode,omitempty"`
+	Runtime    qdcVoiceRuntimeStatus `json:"runtime"`
+	USBCfg     string                `json:"usbcfg,omitempty"`
+	IMS        string                `json:"ims,omitempty"`
+	Warning    string                `json:"warning,omitempty"`
+	LastError  string                `json:"last_error,omitempty"`
 }
 
 type voiceService struct {
-	mu           sync.Mutex
-	runAT        func(string, time.Duration) (string, error)
-	audio        voiceAudioBridge
-	demo         bool
-	lastError    string
-	audioRoute   bool
-	routeAttempt time.Time
+	mu              sync.Mutex
+	runAT           func(string, time.Duration) (string, error)
+	audio           voiceAudioBridge
+	runtime         moduleVoiceRuntime
+	demo            bool
+	lastError       string
+	audioRoute      bool
+	routeMode       string
+	routeAttempt    time.Time
+	routeStarting   bool
+	routeGeneration uint64
+	callActive      bool
 }
 
-func newVoiceService(runAT func(string, time.Duration) (string, error), demo bool) *voiceService {
-	return &voiceService{runAT: runAT, audio: newVoiceAudioBridge(), demo: demo}
+func newVoiceService(
+	runAT func(string, time.Duration) (string, error),
+	runSensitiveAT func(string, time.Duration) (string, error),
+	demo bool,
+) *voiceService {
+	service := &voiceService{runAT: runAT, audio: newVoiceAudioBridge(), demo: demo}
+	if !demo {
+		service.runtime = newQDCVoiceRuntime(runAT, runSensitiveAT)
+	}
+	return service
 }
 
 func (a *app) currentVoiceService() *voiceService {
 	a.voiceMu.Lock()
 	defer a.voiceMu.Unlock()
 	if a.voice == nil {
-		a.voice = newVoiceService(a.runATCommand, a.demo)
+		a.voice = newVoiceService(a.runATCommand, a.runSensitiveATCommand, a.demo)
 	}
 	return a.voice
 }
@@ -65,6 +81,9 @@ func (a *app) stopVoiceService() {
 	a.voiceMu.Unlock()
 	if service != nil {
 		service.StopAudio()
+		if service.runtime != nil {
+			service.runtime.Shutdown()
+		}
 	}
 }
 
@@ -78,12 +97,14 @@ func (a *app) voiceCalls(w http.ResponseWriter, _ *http.Request) {
 	snapshot := a.callSnapshot()
 	service.mu.Lock()
 	audioRoute := service.audioRoute
+	routeMode := service.routeMode
 	service.mu.Unlock()
 	response := map[string]any{
 		"calls": snapshot.Calls, "active": snapshot.Active, "history": snapshot.History,
 		"polling": snapshot.Polling, "poll_interval_s": int(snapshot.PollInterval.Seconds()),
 		"last_poll": snapshot.LastPoll, "last_poll_error": snapshot.LastPollError,
 		"audio": service.audio.Status(), "audio_route": audioRoute,
+		"route_mode": routeMode, "runtime": service.runtimeStatus(),
 		"recording": service.audio.RecordingStatus(),
 	}
 	writeJSON(w, http.StatusOK, response)
@@ -140,6 +161,67 @@ func (a *app) voiceAudioStop(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (a *app) voiceRuntimeInstall(w http.ResponseWriter, r *http.Request) {
+	if len(a.callSnapshot().Calls) > 0 {
+		writeError(w, http.StatusConflict, "请先结束当前通话，再安装 QDC507 音频组件")
+		return
+	}
+	service := a.currentVoiceService()
+	if service.runtime == nil {
+		writeError(w, http.StatusNotImplemented, "当前模式不支持 QDC507 音频组件")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Minute)
+	defer cancel()
+	if err := service.runtime.Install(ctx); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "runtime": service.runtime.Status()})
+}
+
+func (a *app) voiceRuntimePrepare(w http.ResponseWriter, r *http.Request) {
+	snapshot := a.callSnapshot()
+	if len(snapshot.Calls) > 0 {
+		writeError(w, http.StatusConflict, "请先结束当前通话，再准备 QDC507 音频组件")
+		return
+	}
+	service := a.currentVoiceService()
+	if service.runtime == nil {
+		writeError(w, http.StatusNotImplemented, "当前模式不支持 QDC507 音频组件")
+		return
+	}
+	service.StopAudio()
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+	if err := service.runtime.Prepare(ctx); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "runtime": service.runtime.Status()})
+}
+
+func (a *app) voiceRuntimeRestore(w http.ResponseWriter, r *http.Request) {
+	snapshot := a.callSnapshot()
+	if len(snapshot.Calls) > 0 {
+		writeError(w, http.StatusConflict, "请先结束当前通话，再恢复模块 USB 配置")
+		return
+	}
+	service := a.currentVoiceService()
+	if service.runtime == nil {
+		writeError(w, http.StatusNotImplemented, "当前模式不支持 QDC507 音频组件")
+		return
+	}
+	service.StopAudio()
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	if err := service.runtime.RestoreUSB(ctx); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "runtime": service.runtime.Status()})
+}
+
 func (a *app) voiceRecordingStart(w http.ResponseWriter, _ *http.Request) {
 	status, err := a.currentVoiceService().audio.StartRecording()
 	if err != nil {
@@ -170,13 +252,14 @@ func (s *voiceService) Overview(calls []voiceCall, callError string) voiceOvervi
 				MacCapture: "MacBook Pro 麦克风", MacPlayback: "MacBook Pro 扬声器",
 			},
 			UACEnabled: true,
+			Runtime:    qdcVoiceRuntimeStatus{Phase: "demo", RuntimeVersion: qdcVoiceRuntimeVersion, UpstreamCommit: qdcVoiceRuntimeCommit},
 			IMS:        `"ims",1,1`,
 		}
 	}
 
 	overview := voiceOverview{
 		Calls: append([]voiceCall(nil), calls...), Audio: s.audio.Status(),
-		Recording: s.audio.RecordingStatus(),
+		Recording: s.audio.RecordingStatus(), Runtime: s.runtimeStatus(),
 	}
 	overview.Inventory = s.audio.Inventory()
 	overview.UACEnabled = overview.Inventory.Available
@@ -187,22 +270,36 @@ func (s *voiceService) Overview(calls []voiceCall, callError string) voiceOvervi
 	}
 	if response, err := s.runAT(`AT+QCFG="usbcfg"`, 4*time.Second); err == nil {
 		overview.USBCfg = firstATPayload(response, "+QCFG:")
+		if s.runtime != nil {
+			s.runtime.ObserveUSBCfg(response)
+			overview.Runtime = s.runtime.Status()
+		}
 	}
 	if response, err := s.runAT(`AT+QCFG="ims"`, 4*time.Second); err == nil {
 		overview.IMS = firstATPayload(response, "+QCFG:")
 	}
 	s.mu.Lock()
 	overview.AudioRoute = s.audioRoute
+	overview.RouteMode = s.routeMode
 	if overview.LastError == "" {
 		overview.LastError = s.lastError
 	}
 	s.mu.Unlock()
 	if !overview.UACEnabled {
 		overview.Warning = "模块呼叫控制可用，但 macOS 尚未枚举 USB Audio；需要启用 usbcfg 的 UAC 位并重启模块。"
+	} else if overview.Runtime.Prepared {
+		overview.Warning = "QDC507 临时语音组件已准备；电话接通后自动启动模块 PCM 路由。建议使用耳机避免回声。"
 	} else {
-		overview.Warning = "VoLTE 由模块和运营商完成；Mac 仅控制通话并桥接 8 kHz 单声道音频。建议使用耳机避免回声。"
+		overview.Warning = "此固件若拒绝 QPCMV，请先安装并准备 QDC507 临时语音组件；该操作需要 adb，但不需要 Docker。"
 	}
 	return overview
+}
+
+func (s *voiceService) runtimeStatus() qdcVoiceRuntimeStatus {
+	if s.runtime == nil {
+		return qdcVoiceRuntimeStatus{Phase: "unavailable", RuntimeVersion: qdcVoiceRuntimeVersion, UpstreamCommit: qdcVoiceRuntimeCommit}
+	}
+	return s.runtime.Status()
 }
 
 func (s *voiceService) QueryCalls() ([]voiceCall, error) {
@@ -224,12 +321,27 @@ func (s *voiceService) ObserveCalls(calls []voiceCall) {
 			break
 		}
 	}
+	s.mu.Lock()
+	s.callActive = active
+	if active && s.routeMode == "qdc507" && s.audioRoute && s.runtime != nil && !s.runtime.Status().Active {
+		s.audioRoute = false
+		s.lastError = "QDC507 模块音频路由已停止，正在尝试恢复"
+	}
+	if !active {
+		s.routeGeneration++
+		s.audioRoute = false
+	}
+	routeMode := s.routeMode
+	routeStarting := s.routeStarting
+	s.mu.Unlock()
 	if active && s.audio.Status().Running {
 		s.ensureModuleAudioRoute()
-	} else if !active {
-		s.mu.Lock()
-		s.audioRoute = false
-		s.mu.Unlock()
+	} else if !active && routeMode == "qdc507" && s.runtime != nil && (s.runtime.Status().Active || routeStarting) {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = s.runtime.StopRoute(ctx)
+		}()
 	}
 }
 
@@ -283,9 +395,7 @@ func (s *voiceService) Answer(withAudio bool) error {
 
 func (s *voiceService) Hangup() error {
 	response, err := s.runAT("AT+CHUP", 5*time.Second)
-	_, _ = s.runAT("AT+QPCMV=0", 2*time.Second)
-	s.resetAudioRoute()
-	s.audio.Stop()
+	s.StopAudio()
 	if err != nil {
 		return fmt.Errorf("挂断失败: %w", err)
 	}
@@ -296,7 +406,12 @@ func (s *voiceService) Hangup() error {
 }
 
 func (s *voiceService) StartAudio() error {
-	if !s.demo {
+	if !s.demo && s.runtime != nil && s.runtime.Status().Prepared {
+		s.mu.Lock()
+		s.routeMode = "qdc507"
+		s.audioRoute = false
+		s.mu.Unlock()
+	} else if !s.demo {
 		response, err := s.runAT("AT+QPCMV=1,2", 3*time.Second)
 		if err != nil {
 			message := fmt.Sprintf("模块 USB 语音路由不可用: %v", err)
@@ -304,16 +419,25 @@ func (s *voiceService) StartAudio() error {
 			return errors.New(message)
 		}
 		if atCommandFailed(response) {
-			message := "当前 QDC507 固件拒绝 QPCMV USB 语音路由，无法启动有声通话；未发起拨号"
+			message := "当前固件拒绝 QPCMV；请先在通话页安装并准备 QDC507 音频组件，然后再启用有声通话"
 			s.setLastError(message)
 			return errors.New(message)
 		}
 		s.mu.Lock()
 		s.audioRoute = true
+		s.routeMode = "qpcmv"
+		s.mu.Unlock()
+	} else {
+		s.mu.Lock()
+		s.routeMode = "demo"
+		s.audioRoute = true
 		s.mu.Unlock()
 	}
 	if err := s.audio.Start(); err != nil {
-		if !s.demo {
+		s.mu.Lock()
+		routeMode := s.routeMode
+		s.mu.Unlock()
+		if routeMode == "qpcmv" {
 			_, _ = s.runAT("AT+QPCMV=0", 2*time.Second)
 		}
 		s.resetAudioRoute()
@@ -325,18 +449,38 @@ func (s *voiceService) StartAudio() error {
 }
 
 func (s *voiceService) StopAudio() {
-	_, _ = s.runAT("AT+QPCMV=0", 2*time.Second)
+	s.mu.Lock()
+	routeMode := s.routeMode
+	s.routeGeneration++
+	s.routeStarting = false
+	s.mu.Unlock()
+	if routeMode == "qdc507" && s.runtime != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = s.runtime.StopRoute(ctx)
+		cancel()
+	} else if routeMode == "qpcmv" {
+		_, _ = s.runAT("AT+QPCMV=0", 2*time.Second)
+	}
 	s.resetAudioRoute()
 	s.audio.Stop()
 }
 
 func (s *voiceService) ensureModuleAudioRoute() {
 	s.mu.Lock()
-	if s.audioRoute || time.Since(s.routeAttempt) < time.Second {
+	if s.audioRoute || s.routeStarting || time.Since(s.routeAttempt) < time.Second {
 		s.mu.Unlock()
 		return
 	}
 	s.routeAttempt = time.Now()
+	routeMode := s.routeMode
+	if routeMode == "qdc507" {
+		s.routeStarting = true
+		s.routeGeneration++
+		generation := s.routeGeneration
+		s.mu.Unlock()
+		go s.startQDCRoute(generation)
+		return
+	}
 	s.mu.Unlock()
 
 	response, err := s.runAT("AT+QPCMV=1,2", 3*time.Second)
@@ -354,9 +498,35 @@ func (s *voiceService) ensureModuleAudioRoute() {
 	s.mu.Unlock()
 }
 
+func (s *voiceService) startQDCRoute(generation uint64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	err := s.runtime.StartRoute(ctx)
+	cancel()
+	s.mu.Lock()
+	stillCurrent := s.callActive && s.routeMode == "qdc507" && s.routeGeneration == generation
+	s.routeStarting = false
+	if err == nil && stillCurrent {
+		s.audioRoute = true
+		s.lastError = ""
+		s.mu.Unlock()
+		return
+	}
+	if err != nil && stillCurrent {
+		s.lastError = "QDC507 音频路由启动失败: " + err.Error()
+	}
+	s.audioRoute = false
+	s.mu.Unlock()
+	if err == nil && !stillCurrent {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = s.runtime.StopRoute(stopCtx)
+		stopCancel()
+	}
+}
+
 func (s *voiceService) resetAudioRoute() {
 	s.mu.Lock()
 	s.audioRoute = false
+	s.routeMode = ""
 	s.routeAttempt = time.Time{}
 	s.mu.Unlock()
 }
