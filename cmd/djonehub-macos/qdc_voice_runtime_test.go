@@ -3,6 +3,7 @@ package main
 import (
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestParseQDCUSBCfgAndToggleADB(t *testing.T) {
@@ -34,6 +35,21 @@ func TestParseADBDevicesAcceptsOnlyReadyDevices(t *testing.T) {
 	input := "List of devices attached\nserial-a device usb:1\nserial-b unauthorized usb:2\n\n"
 	if got := parseADBDevices(input); !reflect.DeepEqual(got, []string{"serial-a"}) {
 		t.Fatalf("devices=%v", got)
+	}
+}
+
+func TestParseADBFreshBootProbe(t *testing.T) {
+	uid, uptime, err := parseADBFreshBootProbe("0\r\n18.75 7.25\r\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uid != "0" || uptime != 18_750*time.Millisecond {
+		t.Fatalf("uid=%q uptime=%s", uid, uptime)
+	}
+	for _, input := range []string{"", "0\nnot-a-number 1.0", "0\n-1.0 1.0"} {
+		if _, _, err := parseADBFreshBootProbe(input); err == nil {
+			t.Fatalf("accepted invalid probe %q", input)
+		}
 	}
 }
 

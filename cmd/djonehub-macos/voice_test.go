@@ -168,9 +168,12 @@ func TestPreparedQDC507RuntimeStartsOnlyAfterCallIsActive(t *testing.T) {
 	if !routeReady || runtime.startCount != 1 {
 		t.Fatalf("routeReady=%v startCount=%d", routeReady, runtime.startCount)
 	}
-	service.StopAudio()
+	service.ObserveCalls(nil)
 	if runtime.stopCount == 0 {
-		t.Fatal("QDC507 route was not stopped with the audio bridge")
+		t.Fatal("QDC507 route was not stopped after the call ended")
+	}
+	if audio.started {
+		t.Fatal("CoreAudio bridge remained active after the call ended")
 	}
 }
 

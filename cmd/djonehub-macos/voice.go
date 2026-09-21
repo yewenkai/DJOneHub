@@ -322,6 +322,7 @@ func (s *voiceService) ObserveCalls(calls []voiceCall) {
 		}
 	}
 	s.mu.Lock()
+	wasActive := s.callActive
 	s.callActive = active
 	if active && s.routeMode == "qdc507" && s.audioRoute && s.runtime != nil && !s.runtime.Status().Active {
 		s.audioRoute = false
@@ -334,6 +335,10 @@ func (s *voiceService) ObserveCalls(calls []voiceCall) {
 	routeMode := s.routeMode
 	routeStarting := s.routeStarting
 	s.mu.Unlock()
+	if !active && wasActive {
+		s.StopAudio()
+		return
+	}
 	if active && s.audio.Status().Running {
 		s.ensureModuleAudioRoute()
 	} else if !active && routeMode == "qdc507" && s.runtime != nil && (s.runtime.Status().Active || routeStarting) {

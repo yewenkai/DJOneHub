@@ -28,6 +28,8 @@ const (
 	qdcRemoteDirectory     = "/tmp/djonehub-call"
 	qdcRoutePIDPath        = "/run/djonehub-voice-route.pid"
 	qdcCalibrationPIDPath  = "/run/djonehub-call-alsaucm.pid"
+	qdcFreshBootMinUptime  = 18 * time.Second
+	qdcFreshBootMaxUptime  = 120 * time.Second
 )
 
 var qdcVoiceRuntimeBaseURL = "https://raw.githubusercontent.com/moluncn/mavo/" +
@@ -87,9 +89,10 @@ type qdcVoiceRuntime struct {
 	serial         string
 	status         qdcVoiceRuntimeStatus
 
-	routeCmd    *exec.Cmd
-	routeDone   chan error
-	routeOutput *synchronizedBuffer
+	routeCmd      *exec.Cmd
+	routeDone     chan error
+	routeOutput   *synchronizedBuffer
+	routeStopping bool
 }
 
 type synchronizedBuffer struct {
@@ -404,6 +407,7 @@ func (r *qdcVoiceRuntime) Prepare(ctx context.Context) error {
 		r.status.ADBEnabled = true
 		r.mu.Unlock()
 	}
+	rebooted := false
 	if config.Functions[5] == 0 {
 		if err := r.saveUSBBackup(config); err != nil {
 			return r.setFailure(err)
@@ -421,9 +425,15 @@ func (r *qdcVoiceRuntime) Prepare(ctx context.Context) error {
 		if _, rebootErr := r.runAT("AT+CFUN=1,1", 8*time.Second); rebootErr != nil {
 			return r.setFailure(fmt.Errorf("重启模块以启用 ADB 失败: %w", rebootErr))
 		}
+		rebooted = true
 	}
 
-	serial, err := r.waitForADB(ctx, 65*time.Second)
+	var serial string
+	if rebooted {
+		serial, err = r.waitForFreshADB(ctx, 80*time.Second)
+	} else {
+		serial, err = r.waitForADB(ctx, 65*time.Second)
+	}
 	if err != nil {
 		return r.setFailure(err)
 	}
@@ -606,6 +616,48 @@ func (r *qdcVoiceRuntime) waitForADB(ctx context.Context, timeout time.Duration)
 	return "", errors.New("等待模块 ADB 接口超时")
 }
 
+func (r *qdcVoiceRuntime) waitForFreshADB(ctx context.Context, timeout time.Duration) (string, error) {
+	deadline := time.Now().Add(timeout)
+	var lastOutput string
+	for time.Now().Before(deadline) {
+		attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		output, _ := r.runADB(attemptCtx, "devices", "-l")
+		cancel()
+		lastOutput = output
+		serials := parseADBDevices(output)
+		if len(serials) == 1 {
+			probeCtx, probeCancel := context.WithTimeout(ctx, 5*time.Second)
+			probe, probeErr := r.runADBForSerial(probeCtx, serials[0], "shell", "id -u; cat /proc/uptime")
+			probeCancel()
+			uid, uptime, parseErr := parseADBFreshBootProbe(probe)
+			if probeErr == nil && parseErr == nil && uid == "0" && uptime >= qdcFreshBootMinUptime && uptime <= qdcFreshBootMaxUptime {
+				return serials[0], nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	if strings.Contains(lastOutput, "unauthorized") {
+		return "", errors.New("模块 ADB 未授权；请重新执行准备")
+	}
+	return "", errors.New("等待模块重启并稳定超时")
+}
+
+func parseADBFreshBootProbe(output string) (string, time.Duration, error) {
+	lines := strings.Fields(strings.ReplaceAll(output, "\r", ""))
+	if len(lines) < 2 {
+		return "", 0, errors.New("ADB 启动探测结果不完整")
+	}
+	uptimeSeconds, err := strconv.ParseFloat(lines[1], 64)
+	if err != nil || uptimeSeconds < 0 {
+		return "", 0, errors.New("ADB 启动时间无效")
+	}
+	return lines[0], time.Duration(uptimeSeconds * float64(time.Second)), nil
+}
+
 func parseADBDevices(output string) []string {
 	var serials []string
 	for _, line := range strings.Split(strings.ReplaceAll(output, "\r", ""), "\n") {
@@ -762,24 +814,29 @@ func (r *qdcVoiceRuntime) StartRoute(ctx context.Context) error {
 	r.routeCmd = cmd
 	r.routeDone = done
 	r.routeOutput = output
+	r.routeStopping = false
 	r.mu.Unlock()
 	go func() {
 		err := cmd.Wait()
 		done <- err
 		r.mu.Lock()
 		if r.routeCmd == cmd {
+			intentionalStop := r.routeStopping
 			r.routeCmd = nil
 			r.routeDone = nil
 			r.routeOutput = nil
 			wasActive := r.status.Active
 			r.status.Active = false
-			if wasActive {
+			if wasActive && !intentionalStop {
 				r.status.Phase = "failed"
 				if err != nil {
 					r.status.LastError = "模块音频路由意外退出: " + err.Error()
 				} else {
 					r.status.LastError = "模块音频路由意外结束"
 				}
+			} else if intentionalStop && r.status.Prepared {
+				r.status.Phase = "prepared"
+				r.status.LastError = ""
 			}
 		}
 		r.mu.Unlock()
@@ -831,12 +888,14 @@ func (r *qdcVoiceRuntime) StopRoute(ctx context.Context) error {
 		r.status.Active = false
 		if r.status.Prepared {
 			r.status.Phase = "prepared"
+			r.status.LastError = ""
 		}
 		r.mu.Unlock()
 		return nil
 	}
 	r.mu.Lock()
 	r.status.Phase = "stopping"
+	r.routeStopping = true
 	r.mu.Unlock()
 	stopCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	_, stopErr := r.shell(stopCtx, `if test -s '`+qdcRoutePIDPath+`'; then read pid expected < '`+qdcRoutePIDPath+`'; current=$(cut -d ' ' -f 22 "/proc/$pid/stat" 2>/dev/null); argv0=$(tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | sed -n '1p'); if test "$current" = "$expected" && test "$argv0" = '`+qdcRemoteDirectory+`/mavo-pcm-bridge.armv7'; then kill -TERM "$pid"; fi; fi`)
@@ -856,7 +915,9 @@ func (r *qdcVoiceRuntime) StopRoute(ctx context.Context) error {
 	r.routeCmd = nil
 	r.routeDone = nil
 	r.routeOutput = nil
+	r.routeStopping = false
 	r.status.Active = false
+	r.status.LastError = ""
 	if r.status.Prepared {
 		r.status.Phase = "prepared"
 	} else {
