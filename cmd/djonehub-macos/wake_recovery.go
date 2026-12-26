@@ -136,12 +136,12 @@ type recoveryPolicy struct {
 	Pause                   time.Duration
 }
 
-// defaultRecoveryPolicy gives macOS a few seconds to bring the NIC back by
+// defaultRecoveryPolicy gives macOS two seconds to bring the NIC back by
 // itself, then re-enumerates, and reboots the module only when that did not
-// help. The NIC has not come back on its own in any lid test, so the first
-// wait is short.
+// help. The NIC stayed down through the whole first wait in four lid tests,
+// so that wait is kept short.
 func defaultRecoveryPolicy() recoveryPolicy {
-	return recoveryPolicy{ModeAttempts: 15, LinkAttempts: 5, ReenumerateLinkAttempts: 8, PostResetLinkAttempts: 20, Pause: 2 * time.Second}
+	return recoveryPolicy{ModeAttempts: 15, LinkAttempts: 2, ReenumerateLinkAttempts: 8, PostResetLinkAttempts: 20, Pause: 2 * time.Second}
 }
 
 type internetRecoveryDeps struct {

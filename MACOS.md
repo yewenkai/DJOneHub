@@ -110,8 +110,9 @@ takes a few seconds. Only when the interface is still missing does it reboot
 the module with `AT+CFUN=1,1` and wait for the interface to return.
 
 - It never changes the usbnet setting and does nothing in other usbnet modes.
-- It gives macOS a few seconds to bring the interface back by itself before it
-  touches the module, and a few more after the re-enumeration before a reboot.
+- It gives macOS a couple of seconds to bring the interface back by itself
+  before it touches the module, and longer after the re-enumeration before a
+  reboot.
 - It does not touch the module while the lid is closed. A USB dark wake with
   the lid closed waits until the lid opens. Clamshell mode with an external
   display also counts as a closed lid; see manual retry below.
