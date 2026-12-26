@@ -93,8 +93,18 @@ type fakeModule struct {
 	busy         bool
 	lidClosed    bool
 	cancelSleep  bool
+	disabled     bool // the switch on the web page is off
+
+	// reenumerate lets recovery re-enumerate the module over USB before a
+	// reset. Observe reports afterReenum from then on, until a reset runs.
+	reenumerate          bool
+	reenumErr            error
+	modeAfterReenum      error // QueryMode error once a re-enumeration ran
+	afterReenum          []dongleLink
+	lidClosesAfterReenum bool // the lid closes during the re-enumeration
 
 	resets    int
+	reenums   int
 	seen      int
 	modeCalls int
 	events    []string
@@ -102,7 +112,24 @@ type fakeModule struct {
 }
 
 func (f *fakeModule) deps() internetRecoveryDeps {
+	var enabled func() bool
+	if f.disabled {
+		enabled = func() bool { return false }
+	}
+	var reenumerate func() error
+	if f.reenumerate {
+		reenumerate = func() error {
+			f.events = append(f.events, "reenum")
+			if f.reenumErr != nil {
+				return f.reenumErr
+			}
+			f.reenums++
+			f.seen = 0
+			return nil
+		}
+	}
 	return internetRecoveryDeps{
+		Enabled: enabled,
 		QueryMode: func() (int, error) {
 			f.events = append(f.events, "mode")
 			f.modeCalls++
@@ -111,6 +138,9 @@ func (f *fakeModule) deps() internetRecoveryDeps {
 			}
 			if f.resets > 0 && f.modeAfter != nil {
 				return -1, f.modeAfter
+			}
+			if f.reenums > 0 && f.modeAfterReenum != nil {
+				return -1, f.modeAfterReenum
 			}
 			return f.mode, f.modeErr
 		},
@@ -122,6 +152,8 @@ func (f *fakeModule) deps() internetRecoveryDeps {
 			links := f.before
 			if f.resets > 0 {
 				links = f.after
+			} else if f.reenums > 0 {
+				links = f.afterReenum
 			}
 			if len(links) == 0 {
 				return missingLink, nil
@@ -137,15 +169,18 @@ func (f *fakeModule) deps() internetRecoveryDeps {
 			f.events = append(f.events, "lock")
 			return func() { f.events = append(f.events, "unlock") }, true
 		},
-		AllowReset: func() bool { return !f.lidClosed },
+		AllowReset: func() bool {
+			return !f.lidClosed && !(f.lidClosesAfterReenum && f.reenums > 0)
+		},
 		Reset: func() error {
 			f.events = append(f.events, "reset")
 			f.resets++
 			f.seen = 0
 			return f.resetErr
 		},
-		Sleep:    func(time.Duration) bool { return !f.cancelSleep },
-		Progress: func(line string) { f.progress = append(f.progress, line) },
+		Reenumerate: reenumerate,
+		Sleep:       func(time.Duration) bool { return !f.cancelSleep },
+		Progress:    func(line string) { f.progress = append(f.progress, line) },
 	}
 }
 
@@ -195,6 +230,56 @@ func TestRunInternetRecovery(t *testing.T) {
 				t.Fatalf("detail %q does not mention %q", result.Detail, tc.detailHint)
 			}
 		})
+	}
+}
+
+// TestRecoverByUSBReenumeration covers the step before AT+CFUN=1,1: the module
+// is re-enumerated over USB and only rebooted when that did not help.
+func TestRecoverByUSBReenumeration(t *testing.T) {
+	policy := recoveryPolicy{ModeAttempts: 2, LinkAttempts: 1, ReenumerateLinkAttempts: 3, PostResetLinkAttempts: 3}
+	cases := []struct {
+		name       string
+		module     fakeModule
+		action     recoveryOutcome
+		next       followUp
+		resets     int
+		reenums    int
+		detailHint string
+	}{
+		{name: "nic is back without a reboot", module: fakeModule{mode: 1, reenumerate: true, afterReenum: []dongleLink{missingLink, healthyLink}}, action: outcomeReenumerate, next: followNone, reenums: 1, detailHint: "重新加载 USB"},
+		{name: "placeholder address is watched", module: fakeModule{mode: 1, reenumerate: true, afterReenum: []dongleLink{tempAddrLink}}, action: outcomeReenumerate, next: followWatch, reenums: 1},
+		{name: "nic stays down", module: fakeModule{mode: 1, reenumerate: true, after: []dongleLink{healthyLink}}, action: outcomeReset, next: followNone, reenums: 1, resets: 1},
+		{name: "request is rejected", module: fakeModule{mode: 1, reenumerate: true, reenumErr: errors.New("USB re-enumeration: LIBUSB_ERROR_NOT_SUPPORTED"), after: []dongleLink{healthyLink}}, action: outcomeReset, next: followNone, resets: 1},
+		{name: "at does not return", module: fakeModule{mode: 1, reenumerate: true, modeAfterReenum: errors.New("DJI USB device is not connected")}, action: outcomeFailed, next: followWatch, reenums: 1, detailHint: "AT 没有重新连上"},
+		{name: "closed lid", module: fakeModule{mode: 1, reenumerate: true, lidClosed: true}, action: outcomeDeferred, next: followNone},
+		{name: "lid closes during the re-enumeration", module: fakeModule{mode: 1, reenumerate: true, lidClosesAfterReenum: true}, action: outcomeDeferred, next: followNone, reenums: 1},
+		{name: "switch turned off", module: fakeModule{mode: 1, reenumerate: true, disabled: true}, action: outcomeSkipped, next: followNone, detailHint: "网页上关闭"},
+		{name: "busy module", module: fakeModule{mode: 1, reenumerate: true, busy: true}, action: outcomeSkipped, next: followRetry},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			module := tc.module
+			result := runInternetRecovery(reasonWake, policy, module.deps())
+			if result.Action != tc.action || result.next != tc.next || module.resets != tc.resets || module.reenums != tc.reenums {
+				t.Fatalf("result=%+v resets=%d reenums=%d events=%v", result, module.resets, module.reenums, module.events)
+			}
+			if tc.detailHint != "" && !strings.Contains(result.Detail, tc.detailHint) {
+				t.Fatalf("detail %q does not mention %q", result.Detail, tc.detailHint)
+			}
+		})
+	}
+}
+
+func TestReenumerationRunsBeforeReset(t *testing.T) {
+	module := fakeModule{mode: 1, reenumerate: true, after: []dongleLink{healthyLink}}
+	policy := recoveryPolicy{ModeAttempts: 1, LinkAttempts: 1, ReenumerateLinkAttempts: 1, PostResetLinkAttempts: 1}
+
+	result := runInternetRecovery(reasonWake, policy, module.deps())
+
+	// The module lock is held across both steps, so no request slips in.
+	want := "mode observe lock reenum mode observe reset mode unlock observe"
+	if got := strings.Join(module.events, " "); got != want || result.Action != outcomeReset {
+		t.Fatalf("events = %q, want %q; result = %+v", got, want, result)
 	}
 }
 
@@ -274,6 +359,12 @@ func TestModuleLockWaitsForCall(t *testing.T) {
 		t.Fatal("recovery should lock the module once the call has ended")
 	}
 	unlock()
+}
+
+func TestReenumerateModuleUSBWithoutBridge(t *testing.T) {
+	if err := (&app{}).reenumerateModuleUSB(); err == nil {
+		t.Fatal("re-enumeration without the USB AT bridge should fail instead of touching anything")
+	}
 }
 
 func TestModuleRebootQuietsExpectedUSBErrors(t *testing.T) {
@@ -606,6 +697,12 @@ func TestObserveLateLink(t *testing.T) {
 	waiting := wakeRecoveryResult{Action: outcomeNone, next: followWatch, Detail: "当前仍是临时地址 192.0.0.2"}
 	if _, got, changed := observeLateLink(watching, waiting, healthyLink, now); !changed || got.Action != outcomeNone || !strings.Contains(got.Detail, "随后拿到地址") {
 		t.Fatalf("address without reset = %+v", got)
+	}
+
+	reloaded := wakeRecoveryResult{Action: outcomeReenumerate, next: followWatch, Detail: "已重新加载 USB 设备，网卡已出现，当前仍是临时地址 192.0.0.2"}
+	if _, got, changed := observeLateLink(watching, reloaded, healthyLink, now); !changed || got.Action != outcomeReenumerate || got.next != followNone ||
+		!strings.Contains(got.Detail, "重新加载 USB") || !strings.Contains(got.Detail, "随后恢复") {
+		t.Fatalf("address after re-enumeration must not be reported as a reboot = %+v", got)
 	}
 
 	if state, _, changed := observeLateLink(watching, failed, tempAddrLink, now); changed || !state.Watching {

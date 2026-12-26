@@ -409,6 +409,7 @@ function maskPhoneNumber(value) {
 function wakeRecoveryLabel(action) {
   switch (action) {
     case "none": return "无需处理";
+    case "reenumerate": return "已重新加载 USB";
     case "reset": return "已重启模块";
     case "skipped": return "已跳过";
     case "deferred": return "等待开盖";
@@ -420,7 +421,7 @@ function wakeRecoveryLabel(action) {
 function wakeRecoveryDetail(recovery) {
   if (recovery.forced_off) return "已通过启动参数 -wake-recovery=false 关闭；去掉该参数并重启 DJOneHub 后才能在这里开启";
   if (!recovery.enabled) return "已关闭：合盖唤醒后不会检查上网网卡，也不会重启模块";
-  return recovery.detail || "合盖唤醒后，若上网模式的 USB 网卡没有回来，会自动重启模块";
+  return recovery.detail || "合盖唤醒后，若上网模式的 USB 网卡没有回来，会先重新加载 USB 设备，无效时再重启模块";
 }
 
 function wakeRecoveryCard(recovery) {

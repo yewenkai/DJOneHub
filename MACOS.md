@@ -104,16 +104,20 @@ Logs are written to `~/Library/Logs/DJOneHub`.
 With usbnet set to 1 (the module's CDC-ECM internet mode), macOS can lose the
 dongle's network interface after the Mac sleeps: the `Baiwang` service and its
 `192.168.225.x` address disappear. DJOneHub checks the interface at startup and
-after every wake. If the interface is missing or has no address, it reboots the
-module with `AT+CFUN=1,1` and waits for the interface to return.
+after every wake. If the interface is missing or has no address, it first asks
+macOS to re-enumerate the module over USB, which leaves the module running and
+takes a few seconds. Only when the interface is still missing does it reboot
+the module with `AT+CFUN=1,1` and wait for the interface to return.
 
 - It never changes the usbnet setting and does nothing in other usbnet modes.
-- It does not reboot the module while the lid is closed. A USB dark wake with
+- It gives macOS a few seconds to bring the interface back by itself before it
+  touches the module, and a few more after the re-enumeration before a reboot.
+- It does not touch the module while the lid is closed. A USB dark wake with
   the lid closed waits until the lid opens. Clamshell mode with an external
   display also counts as a closed lid; see manual retry below.
-- It does not reboot the module while an SMS, usbnet switch or module reboot
-  is running, and those requests wait while the module reboots.
-- It does not reboot the module during a call, including one still ringing.
+- It does not touch the module while an SMS, usbnet switch or module reboot
+  is running, and those requests wait while it does.
+- It does not touch the module during a call, including one still ringing.
 - `192.0.0.2` is a placeholder macOS assigns before the module's DHCP reply.
   DJOneHub waits for the real address instead of rebooting.
 - If the interface still does not come back, DJOneHub tries again: 3 minutes

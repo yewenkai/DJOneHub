@@ -168,6 +168,27 @@ func (u *usbAT) Close() {
 	u.ctx = nil
 }
 
+// Reenumerate asks macOS to re-enumerate the module over USB, as if it had
+// been unplugged and plugged back in. The module keeps running. The call waits
+// for the device to come back and, when its descriptors are unchanged, keeps
+// this handle valid and the AT interface claimed. An error does not say
+// whether the device moved: libusb also reports one when it did.
+func (u *usbAT) Reenumerate() error {
+	if u == nil {
+		return errors.New("USB AT device is not open")
+	}
+
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.handle == nil {
+		return errors.New("USB AT device is not open")
+	}
+	if rc := C.libusb_reset_device(u.handle); rc != 0 {
+		return &usbError{Op: "USB re-enumeration", Code: int(rc), Name: usbErrorName(rc)}
+	}
+	return nil
+}
+
 func (u *usbAT) Command(cmd string, timeout time.Duration) (string, error) {
 	if u == nil {
 		return "", errors.New("USB AT device is not open")

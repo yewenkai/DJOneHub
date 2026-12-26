@@ -226,10 +226,14 @@ func observeLateLink(state wakeMonitorState, last wakeRecoveryResult, link dongl
 	if last.next != followWatch {
 		return state, last, false
 	}
-	if last.Action == outcomeNone {
+	switch last.Action {
+	case outcomeNone:
 		last = last.with(outcomeNone, followNone,
 			note{zh: "上网网卡随后拿到地址：" + link.describe(), en: "the internet interface got its address: " + link.String()})
-	} else {
+	case outcomeReenumerate:
+		last = last.with(outcomeReenumerate, followNone,
+			note{zh: "已重新加载 USB 设备，上网网卡随后恢复：" + link.describe(), en: "the internet link came back after the USB re-enumeration: " + link.String()})
+	default:
 		last = last.with(outcomeReset, followNone,
 			note{zh: "已重启模块，上网网卡随后恢复：" + link.describe(), en: "the internet link came back after the reboot: " + link.String()})
 	}

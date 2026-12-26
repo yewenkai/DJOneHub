@@ -15,6 +15,10 @@ func openDJIUSBAT() (*usbAT, error) {
 
 func (u *usbAT) Close() {}
 
+func (u *usbAT) Reenumerate() error {
+	return errors.New("USB AT is unavailable in this build")
+}
+
 func (u *usbAT) Command(_ string, _ time.Duration) (string, error) {
 	return "", errors.New("USB AT is unavailable in this build")
 }

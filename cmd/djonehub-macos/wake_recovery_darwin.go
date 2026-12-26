@@ -228,9 +228,11 @@ func (a *app) recoverInternetLink(ctx context.Context, reason recoveryReason) wa
 			open, known := lidIsOpen(ctx)
 			return !known || open
 		},
-		Reset:    a.resetModuleForRecovery,
-		Sleep:    func(d time.Duration) bool { return sleepCtx(ctx, d) },
-		Progress: func(line string) { logRecovery("%s", line) },
+		Reset: a.resetModuleForRecovery,
+		// Re-enumeration leaves the module running, so it runs before a reboot.
+		Reenumerate: a.reenumerateModuleUSB,
+		Sleep:       func(d time.Duration) bool { return sleepCtx(ctx, d) },
+		Progress:    func(line string) { logRecovery("%s", line) },
 	})
 	result.At = time.Now()
 	return result

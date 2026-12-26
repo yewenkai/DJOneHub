@@ -1,9 +1,10 @@
 // Wake recovery brings back the macOS ECM interface after sleep. usbnet=1
 // stays stored on the module, but sleep can drop the USB enumeration, so the
-// Baiwang service and its 192.168.225.x address disappear. Recovery sends one
-// AT+CFUN=1,1 when that interface is missing or has no address. It does not
-// rewrite usbnet, and it does not reset the module while the lid is closed,
-// because kern.waketime also moves on a USB dark wake.
+// Baiwang service and its 192.168.225.x address disappear. Recovery first asks
+// macOS to re-enumerate the module over USB, which leaves it running, and sends
+// one AT+CFUN=1,1 when the interface is still missing or has no address. It
+// does not rewrite usbnet, and it does not touch the module while the lid is
+// closed, because kern.waketime also moves on a USB dark wake.
 package main
 
 import (
@@ -43,11 +44,12 @@ const (
 type recoveryOutcome string
 
 const (
-	outcomeNone     recoveryOutcome = "none"     // link already up, or usbnet is not the internet mode
-	outcomeReset    recoveryOutcome = "reset"    // AT+CFUN=1,1 brought the link back
-	outcomeSkipped  recoveryOutcome = "skipped"  // module busy, or AT or the NIC could not be read yet
-	outcomeDeferred recoveryOutcome = "deferred" // lid closed; recovery runs once it opens
-	outcomeFailed   recoveryOutcome = "failed"   // the link is still not back
+	outcomeNone        recoveryOutcome = "none"        // link already up, or usbnet is not the internet mode
+	outcomeReenumerate recoveryOutcome = "reenumerate" // USB re-enumeration brought the link back without a reboot
+	outcomeReset       recoveryOutcome = "reset"       // AT+CFUN=1,1 brought the link back
+	outcomeSkipped     recoveryOutcome = "skipped"     // module busy, or AT or the NIC could not be read yet
+	outcomeDeferred    recoveryOutcome = "deferred"    // lid closed; recovery runs once it opens
+	outcomeFailed      recoveryOutcome = "failed"      // the link is still not back
 )
 
 // followUp tells the wake monitor what to do after a recovery run.
@@ -125,14 +127,21 @@ func (r wakeRecoveryResult) afterReset(what note, err error) wakeRecoveryResult 
 }
 
 type recoveryPolicy struct {
-	ModeAttempts          int // polls for AT+QCFG="usbnet" to answer
-	LinkAttempts          int // polls for the NIC before deciding to reset
-	PostResetLinkAttempts int // polls for the NIC to re-enumerate after AT+CFUN
-	Pause                 time.Duration
+	ModeAttempts int // polls for AT+QCFG="usbnet" to answer
+	LinkAttempts int // polls for the NIC before touching the module
+	// ReenumerateLinkAttempts polls for the NIC after the USB re-enumeration
+	// and before the module is rebooted.
+	ReenumerateLinkAttempts int
+	PostResetLinkAttempts   int // polls for the NIC to re-enumerate after AT+CFUN
+	Pause                   time.Duration
 }
 
+// defaultRecoveryPolicy gives macOS a few seconds to bring the NIC back by
+// itself, then re-enumerates, and reboots the module only when that did not
+// help. The NIC has not come back on its own in any lid test, so the first
+// wait is short.
 func defaultRecoveryPolicy() recoveryPolicy {
-	return recoveryPolicy{ModeAttempts: 15, LinkAttempts: 10, PostResetLinkAttempts: 20, Pause: 2 * time.Second}
+	return recoveryPolicy{ModeAttempts: 15, LinkAttempts: 5, ReenumerateLinkAttempts: 8, PostResetLinkAttempts: 20, Pause: 2 * time.Second}
 }
 
 type internetRecoveryDeps struct {
@@ -148,7 +157,10 @@ type internetRecoveryDeps struct {
 	// while the lid is closed. Nil allows the reset.
 	AllowReset func() bool
 	Reset      func() error
-	Sleep      func(time.Duration) bool
+	// Reenumerate asks macOS to re-enumerate the module over USB. It runs
+	// before Reset and leaves the module running. Nil goes straight to Reset.
+	Reenumerate func() error
+	Sleep       func(time.Duration) bool
 	// Progress receives one line per step, so the log says what recovery is
 	// doing and what it waits for. Nil drops them.
 	Progress func(string)
@@ -204,7 +216,15 @@ func runInternetRecovery(reason recoveryReason, policy recoveryPolicy, deps inte
 	if !ok {
 		return result.skipped(note{}, errRecoveryBusy)
 	}
-	result, rebooted := sendReset(result, policy, deps, link)
+	if action, why, blocked := blockedReset(deps); blocked {
+		unlock()
+		return result.with(action, followNone, why)
+	}
+	result, reloaded := reloadModuleUSB(result, policy, deps, link)
+	var rebooted bool
+	if !reloaded {
+		result, rebooted = sendReset(result, policy, deps, link)
+	}
 	unlock()
 	if !rebooted {
 		return result
@@ -228,17 +248,57 @@ func runInternetRecovery(reason recoveryReason, policy recoveryPolicy, deps inte
 	}
 }
 
+// blockedReset reports whether the module must be left alone right now, with
+// the outcome to report: the feature was turned off on the web page during
+// the run, or the lid is closed. It guards the USB re-enumeration and
+// AT+CFUN=1,1 alike, and is checked again right before the reboot.
+func blockedReset(deps internetRecoveryDeps) (recoveryOutcome, note, bool) {
+	switch {
+	case deps.Enabled != nil && !deps.Enabled():
+		return outcomeSkipped, note{zh: "唤醒恢复已在网页上关闭，没有重启模块", en: "turned off on the web page; the module was not rebooted"}, true
+	case deps.AllowReset != nil && !deps.AllowReset():
+		return outcomeDeferred, note{zh: "合盖休眠中，等开盖后再恢复上网网卡", en: "the lid is closed; recovery continues once it opens"}, true
+	}
+	return "", note{}, false
+}
+
+// reloadModuleUSB asks macOS to re-enumerate the module and waits for AT and
+// the NIC. done is true when the run ends here: the NIC answered, or its
+// state could not be read. False means the module still needs AT+CFUN=1,1.
+func reloadModuleUSB(result wakeRecoveryResult, policy recoveryPolicy, deps internetRecoveryDeps, link dongleLink) (wakeRecoveryResult, bool) {
+	if deps.Reenumerate == nil {
+		return result, false
+	}
+	if err := deps.Reenumerate(); err != nil {
+		deps.progress("USB re-enumeration failed: %v; rebooting the module", err)
+		return result, false
+	}
+	if _, err := pollUSBNetMode(policy, deps, "waiting for USB AT to reconnect after the re-enumeration"); err != nil {
+		return result.afterReset(note{zh: "已重新加载 USB 设备，但 AT 没有重新连上", en: "USB was re-enumerated, but AT did not come back"}, err), true
+	}
+	link, err := pollDongleLink(policy.ReenumerateLinkAttempts, policy, deps, "USB re-enumerated; waiting for macOS to bring up the internet interface")
+	if err != nil {
+		return result.afterReset(note{zh: "已重新加载 USB 设备，但没有读到上网网卡", en: "USB was re-enumerated, but the network interfaces could not be read"}, err), true
+	}
+	switch {
+	case link.healthy():
+		return result.with(outcomeReenumerate, followNone,
+			note{zh: "已重新加载 USB 设备，上网网卡恢复：" + link.describe(), en: "USB re-enumerated; internet link is back: " + link.String()}), true
+	case link.provisional():
+		return result.with(outcomeReenumerate, followWatch, notef(
+			"已重新加载 USB 设备，网卡已出现，当前仍是临时地址 %s",
+			"USB re-enumerated; interface is up with placeholder address %s", link.IPv4)), true
+	}
+	deps.progress("USB re-enumerated, but macOS still has no internet interface (%s); rebooting the module", link)
+	return result, false
+}
+
 // sendReset sends AT+CFUN=1,1 and waits for AT to answer again. The caller
 // holds the module lock for this window, so a queued SMS or usbnet request
 // waits for the module instead of running into the reboot.
 func sendReset(result wakeRecoveryResult, policy recoveryPolicy, deps internetRecoveryDeps, link dongleLink) (wakeRecoveryResult, bool) {
-	if deps.Enabled != nil && !deps.Enabled() {
-		return result.with(outcomeSkipped, followNone,
-			note{zh: "唤醒恢复已在网页上关闭，没有重启模块", en: "turned off on the web page; the module was not rebooted"}), false
-	}
-	if deps.AllowReset != nil && !deps.AllowReset() {
-		return result.with(outcomeDeferred, followNone,
-			note{zh: "合盖休眠中，等开盖后再恢复上网网卡", en: "the lid is closed; recovery continues once it opens"}), false
+	if action, why, blocked := blockedReset(deps); blocked {
+		return result.with(action, followNone, why), false
 	}
 	deps.progress("macOS still has no internet interface (%s); rebooting the module", link)
 	if err := deps.Reset(); err != nil {
@@ -380,6 +440,36 @@ func (a *app) resetModuleForRecovery() error {
 		a.abortModuleReboot(err)
 	}
 	return err
+}
+
+// reenumerateModuleUSB asks macOS to re-enumerate the module over USB, as if it
+// had been unplugged and plugged back in. The module keeps running, so its
+// CDC-ECM interface comes back in a few seconds when this is enough. libusb
+// waits for the device and keeps the AT bridge valid when its descriptors did
+// not change.
+//
+// An error does not say whether the device moved: libusb reports one for a
+// rejected request and also when the re-enumeration replaced the device. The
+// bridge is probed to tell them apart. When the device did move, the old
+// handle is dead, so the bridge is dropped and the next AT request opens a
+// new one.
+func (a *app) reenumerateModuleUSB() error {
+	if a.modem != nil {
+		return errors.New("USB re-enumeration needs the USB AT bridge")
+	}
+	dev := a.currentUSBAT()
+	if dev == nil {
+		return errors.New("USB AT bridge is not open")
+	}
+	err := dev.Reenumerate()
+	if err == nil {
+		return nil
+	}
+	if response, probeErr := dev.Command("AT", 900*time.Millisecond); probeErr == nil && atProbeSucceeded(response) {
+		return err
+	}
+	a.markUSBATDetached("USB re-enumeration")
+	return nil
 }
 
 func (a *app) setWakeRecovery(result wakeRecoveryResult) {
