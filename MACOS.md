@@ -111,8 +111,9 @@ module with `AT+CFUN=1,1` and waits for the interface to return.
 - It does not reboot the module while the lid is closed. A USB dark wake with
   the lid closed waits until the lid opens. Clamshell mode with an external
   display also counts as a closed lid; see manual retry below.
-- It does not reboot the module while an SMS, usbnet switch, module reboot or
-  eSIM request is running, and those requests wait while the module reboots.
+- It does not reboot the module while an SMS, usbnet switch or module reboot
+  is running, and those requests wait while the module reboots.
+- It does not reboot the module during a call, including one still ringing.
 - `192.0.0.2` is a placeholder macOS assigns before the module's DHCP reply.
   DJOneHub waits for the real address instead of rebooting.
 - If the interface still does not come back, DJOneHub tries again: 3 minutes
