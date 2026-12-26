@@ -134,7 +134,7 @@ func (f *fakeModule) deps() internetRecoveryDeps {
 			f.events = append(f.events, "mode")
 			f.modeCalls++
 			if f.modeCalls <= f.modeFailures {
-				return -1, errors.New("DJI USB device is not connected")
+				return -1, errModuleNotConnected
 			}
 			if f.resets > 0 && f.modeAfter != nil {
 				return -1, f.modeAfter
@@ -205,7 +205,7 @@ func TestRunInternetRecovery(t *testing.T) {
 		{name: "temporary address after reset is watched", module: fakeModule{mode: 1, after: []dongleLink{tempAddrLink}}, action: outcomeReset, next: followWatch, resets: 1, detailHint: "192.0.0.2"},
 		{name: "interface still missing after reset", module: fakeModule{mode: 1}, action: outcomeFailed, next: followWatch, resets: 1, detailHint: "仍未恢复"},
 		{name: "reset command fails", module: fakeModule{mode: 1, resetErr: errors.New("USB bulk write short transfer: 0/12")}, action: outcomeFailed, next: followWatch, resets: 1, detailHint: "重启模块失败"},
-		{name: "at does not return after reset", module: fakeModule{mode: 1, modeAfter: errors.New("DJI USB device is not connected")}, action: outcomeFailed, next: followWatch, resets: 1, detailHint: "AT 没有重新连上"},
+		{name: "at does not return after reset", module: fakeModule{mode: 1, modeAfter: errModuleNotConnected}, action: outcomeFailed, next: followWatch, resets: 1, detailHint: "AT 没有重新连上"},
 		{name: "at never answers", module: fakeModule{modeErr: errors.New("USB AT command timed out without response")}, action: outcomeSkipped, next: followRetry, detailHint: "AT"},
 		{name: "nic inspection failure does not reset", module: fakeModule{mode: 1, observeErr: errors.New("networksetup failed")}, action: outcomeSkipped, next: followRetry, detailHint: "networksetup"},
 		{name: "busy module is retried later", module: fakeModule{mode: 1, busy: true}, action: outcomeSkipped, next: followRetry, detailHint: "稍后再试"},
@@ -250,7 +250,7 @@ func TestRecoverByUSBReenumeration(t *testing.T) {
 		{name: "placeholder address is watched", module: fakeModule{mode: 1, reenumerate: true, afterReenum: []dongleLink{tempAddrLink}}, action: outcomeReenumerate, next: followWatch, reenums: 1},
 		{name: "nic stays down", module: fakeModule{mode: 1, reenumerate: true, after: []dongleLink{healthyLink}}, action: outcomeReset, next: followNone, reenums: 1, resets: 1},
 		{name: "request is rejected", module: fakeModule{mode: 1, reenumerate: true, reenumErr: errors.New("USB re-enumeration: LIBUSB_ERROR_NOT_SUPPORTED"), after: []dongleLink{healthyLink}}, action: outcomeReset, next: followNone, resets: 1},
-		{name: "at does not return", module: fakeModule{mode: 1, reenumerate: true, modeAfterReenum: errors.New("DJI USB device is not connected")}, action: outcomeFailed, next: followWatch, reenums: 1, detailHint: "AT 没有重新连上"},
+		{name: "at does not return", module: fakeModule{mode: 1, reenumerate: true, modeAfterReenum: errModuleNotConnected}, action: outcomeFailed, next: followWatch, reenums: 1, detailHint: "AT 没有重新连上"},
 		{name: "closed lid", module: fakeModule{mode: 1, reenumerate: true, lidClosed: true}, action: outcomeDeferred, next: followNone},
 		{name: "lid closes during the re-enumeration", module: fakeModule{mode: 1, reenumerate: true, lidClosesAfterReenum: true}, action: outcomeDeferred, next: followNone, reenums: 1},
 		{name: "switch turned off", module: fakeModule{mode: 1, reenumerate: true, disabled: true}, action: outcomeSkipped, next: followNone, detailHint: "网页上关闭"},
@@ -315,6 +315,32 @@ func TestRecoveryProgress(t *testing.T) {
 	runInternetRecovery(reasonWake, policy, quiet.deps())
 	if len(quiet.progress) != 0 {
 		t.Fatalf("a healthy link needs no progress lines: %q", quiet.progress)
+	}
+}
+
+// TestRecoveryStopsWhenModuleNotConnected covers the usual state of a Mac
+// whose module is unplugged: one look, then nothing scheduled and no failure
+// report. A module that is present but silent is still retried.
+func TestRecoveryStopsWhenModuleNotConnected(t *testing.T) {
+	policy := recoveryPolicy{ModeAttempts: 3, LinkAttempts: 1, ReenumerateLinkAttempts: 1, PostResetLinkAttempts: 1, Pause: 10 * time.Millisecond}
+	absent := fakeModule{mode: 1, modeFailures: 1 << 30, reenumerate: true, before: []dongleLink{missingLink}}
+	result := runInternetRecovery(reasonWake, policy, absent.deps())
+	if result.Action != outcomeSkipped || result.next != followNone ||
+		result.Detail != "模块未连接，无需恢复" || result.logText != "the module is not connected; nothing to recover" {
+		t.Fatalf("result = %+v", result)
+	}
+	if absent.resets != 0 || absent.reenums != 0 || strings.Join(absent.events, " ") != "mode mode mode" {
+		t.Fatalf("events = %q, resets = %d, re-enumerations = %d", absent.events, absent.resets, absent.reenums)
+	}
+	state := finishRecovery(wakeMonitorState{}, result, wakeSignal{Now: time.Now()})
+	if state.following() {
+		t.Fatalf("nothing should be scheduled after an absent module: %+v", state)
+	}
+
+	silent := fakeModule{mode: 1, modeErr: errors.New("USB AT command timed out without response")}
+	result = runInternetRecovery(reasonWake, policy, silent.deps())
+	if result.Action != outcomeSkipped || result.next != followRetry || !strings.Contains(result.Detail, "AT 没有及时恢复") {
+		t.Fatalf("a present but silent module must be retried: %+v", result)
 	}
 }
 

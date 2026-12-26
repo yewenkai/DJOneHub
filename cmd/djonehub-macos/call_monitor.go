@@ -66,7 +66,7 @@ func (a *app) pollCallOnce() error {
 		return nil
 	}
 	if a.modem == nil && a.currentUSBDevice() == nil {
-		err := fmt.Errorf("DJI USB device is not connected")
+		err := errModuleNotConnected
 		a.applyCallPoll(nil, time.Now())
 		a.setCallPollStatus(err)
 		return err

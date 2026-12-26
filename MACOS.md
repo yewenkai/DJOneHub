@@ -113,6 +113,9 @@ the module with `AT+CFUN=1,1` and wait for the interface to return.
 - It gives macOS a couple of seconds to bring the interface back by itself
   before it touches the module, and longer after the re-enumeration before a
   reboot.
+- When the module is not connected, it looks for it for about half a minute
+  after the wake and then stops for that wake. Nothing is retried, and the
+  card reports that the module is not connected.
 - It does not touch the module while the lid is closed. A USB dark wake with
   the lid closed waits until the lid opens. Clamshell mode with an external
   display also counts as a closed lid; see manual retry below.

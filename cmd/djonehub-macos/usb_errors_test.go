@@ -14,7 +14,7 @@ func TestUSBErrorClassification(t *testing.T) {
 	other := usbErr(libusbErrorOther, "LIBUSB_ERROR_OTHER")
 	timeout := usbErr(libusbErrorTimeout, "LIBUSB_ERROR_TIMEOUT")
 	noResponse := fmt.Errorf("select storage: %w", errUSBATNoResponse)
-	notConnected := errors.New("DJI USB device is not connected")
+	notConnected := fmt.Errorf("open USB AT: %w", errModuleNotConnected)
 
 	for _, err := range []error{noDevice, other, noResponse} {
 		if !usbATDropped(err) || !resetCutOff(err) {
@@ -29,6 +29,9 @@ func TestUSBErrorClassification(t *testing.T) {
 	}
 	if noDevice.Error() != "set SMS PDU mode: USB bulk write: LIBUSB_ERROR_NO_DEVICE" {
 		t.Fatalf("message = %q", noDevice.Error())
+	}
+	if _, err := (&app{}).openUSBAT(false); !errors.Is(err, errModuleNotConnected) {
+		t.Fatalf("an absent module should report errModuleNotConnected, got %v", err)
 	}
 
 	a := &app{usbAT: &usbAT{}}

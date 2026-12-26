@@ -47,7 +47,7 @@ const (
 	outcomeNone        recoveryOutcome = "none"        // link already up, or usbnet is not the internet mode
 	outcomeReenumerate recoveryOutcome = "reenumerate" // USB re-enumeration brought the link back without a reboot
 	outcomeReset       recoveryOutcome = "reset"       // AT+CFUN=1,1 brought the link back
-	outcomeSkipped     recoveryOutcome = "skipped"     // module busy, or AT or the NIC could not be read yet
+	outcomeSkipped     recoveryOutcome = "skipped"     // module busy or not connected, or AT or the NIC could not be read yet
 	outcomeDeferred    recoveryOutcome = "deferred"    // lid closed; recovery runs once it opens
 	outcomeFailed      recoveryOutcome = "failed"      // the link is still not back
 )
@@ -102,6 +102,10 @@ var (
 		zh: "模块正在执行短信、通话或模式切换，稍后再试",
 		en: "the module is busy with an SMS, a call or a usbnet request; trying again later",
 	}
+	// noteModuleNotConnected ends a run that found no module on USB. There is
+	// nothing to recover, so the monitor does not retry: the module is usually
+	// just unplugged.
+	noteModuleNotConnected = note{zh: "模块未连接，无需恢复", en: "the module is not connected; nothing to recover"}
 )
 
 // skipped reports a run that could not tell whether the link needs a reset.
@@ -190,6 +194,13 @@ func runInternetRecovery(reason recoveryReason, policy recoveryPolicy, deps inte
 	result := wakeRecoveryResult{Reason: reason}
 	mode, err := pollUSBNetMode(policy, deps, "module AT is not answering yet; USB devices need a few seconds to power up after a wake")
 	if err != nil {
+		// Still no module after the whole first look: it is unplugged. Retrying
+		// would only end in a failure report. After a reset or a re-enumeration
+		// the module is expected to leave USB for a while, so only this first
+		// look ends the run.
+		if errors.Is(err, errModuleNotConnected) {
+			return result.with(outcomeSkipped, followNone, noteModuleNotConnected)
+		}
 		return result.skipped(note{zh: "模块 AT 没有及时恢复", en: "module AT did not answer"}, err)
 	}
 	if mode != usbNetECM {

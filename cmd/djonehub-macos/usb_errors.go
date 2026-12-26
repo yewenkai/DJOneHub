@@ -26,6 +26,10 @@ func (e *usbError) Error() string {
 // errUSBATNoResponse means a command was written but the module never answered.
 var errUSBATNoResponse = errors.New("USB AT command timed out without response")
 
+// errModuleNotConnected means the module is not on USB at all, as opposed to
+// present but not answering.
+var errModuleNotConnected = errors.New("DJI USB device is not connected")
+
 func usbErrorCode(err error) (int, bool) {
 	var usbErr *usbError
 	if !errors.As(err, &usbErr) {

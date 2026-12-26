@@ -861,8 +861,8 @@ func (a *app) openUSBAT(present bool) (*usbAT, error) {
 	}
 	if !present {
 		a.port = "未检测到 DJI USB 设备"
-		a.discoveryError = "DJI USB device is not connected"
-		return nil, errors.New("DJI USB device is not connected")
+		a.discoveryError = errModuleNotConnected.Error()
+		return nil, errModuleNotConnected
 	}
 	if !a.usbATBackoffUntil.IsZero() && time.Now().Before(a.usbATBackoffUntil) {
 		if a.usbATBackoffErr != "" {
