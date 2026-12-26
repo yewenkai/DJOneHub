@@ -107,19 +107,20 @@ func (a *app) collectStatusFromModem() (any, error) {
 
 	// A libusb handle may survive a physical unplug. Refresh the macOS USB
 	// inventory before using it so the cache never retains a detached module.
-	if a.usbAT != nil && a.currentUSBDevice() == nil {
+	if a.currentUSBAT() != nil && a.currentUSBDevice() == nil {
 		a.markUSBATDetached("DJI USB device disconnected")
 	}
-	if err := a.ensureUSBAT(); err != nil {
-		log.Printf("USB AT retry failed: %v", err)
-	}
-	if a.usbAT != nil {
-		status, err := a.usbATStatus()
+	dev, err := a.ensureUSBAT()
+	a.reportUSBError(&a.usbRetryLog, "USB AT retry failed", err)
+	if dev != nil {
+		status, err := a.usbATStatus(dev)
 		if err == nil {
 			return status, nil
 		}
 		a.resetUSBATIfGone(err)
-		log.Printf("USB AT status failed: %v", err)
+		if !a.moduleRebooting() {
+			log.Printf("USB AT status failed: %v", err)
+		}
 	}
 
 	usbDevice := a.currentUSBDevice()
